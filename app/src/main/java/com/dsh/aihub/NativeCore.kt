@@ -233,6 +233,69 @@ object NativeCore {
         return account
     }
 
+    /**
+     * 带故障转移的选号。
+     *
+     * <p><b>与 [accountForRequest] 的区别</b>：后者只返回「该用哪个」，
+     * 遇到失败的账号只会被冷却，下一次请求仍可能选中它（如果冷却到期）。
+     * 本方法在同一请求内按 [FailoverState] 的记录挑一个**未被本请求判定失败**的账号，
+     * 从而实现「额度耗尽立即换、连续错误累计 5 次换」。</p>
+     *
+     * <p><b>候选顺序</b>：仍以 [NativeStore.selectAccountForSession] 的加权选号为第一优先，
+     * 它没被排除时直接用（保持会话粘性与权重逻辑不变）；被排除时才回退到
+     * [NativeStore.listAccounts] 里按优先级排序找替补。</p>
+     *
+     * @param model 模型名，用于隔离不同模型的失败状态
+     * @return 选中的账号；全部不可用时抛 IOException
+     */
+    private fun nowSeconds(): Long = System.currentTimeMillis() / 1000
+
+    fun accountForRequestWithFailover(
+        context: Context,
+        model: String,
+        region: AccountRegion? = null,
+        sessionKey: String? = null,
+    ): Account {
+        migrateLegacy(context)
+
+        // ① 先走原有逻辑拿到「首选项」，保持权重/会话粘性行为不变
+        val preferred = runCatching {
+            store(context).selectAccountForSession(sessionKey, region?.id)
+                ?.getString("account_key")
+        }.getOrNull()
+
+        // ② 组装候选列表：首选项排最前，其余按优先级补上
+        val candidates = buildList {
+            if (preferred != null) add(preferred)
+            val all = store(context).listAccounts()
+            for (i in 0 until all.length()) {
+                val acc = all.optJSONObject(i) ?: continue
+                val key = acc.optString("account_key")
+                if (key.isBlank() || key == preferred) continue
+                // 与 selectAccount 的可用性口径保持一致
+                if (!acc.optBoolean("enabled", true)) continue
+                if (acc.optDouble("cooldown_until", 0.0) > nowSeconds()) continue
+                if (!acc.isNull("credits_remaining") && acc.optDouble("credits_remaining") <= 0) continue
+                if (region != null && acc.optString("region") != region.id) continue
+                add(key)
+            }
+        }
+
+        // ③ 让 FailoverState 从候选里挑一个没被本请求判定失败的
+        val chosenKey = FailoverState.choose(model, candidates)
+            ?: throw IOException(
+                if (region == null) "所有账号均不可用（本请求内已尝试过）"
+                else "没有可用的${region.label}账号"
+            )
+
+        var account = loadAccount(context, chosenKey) ?: throw IOException("账号认证数据缺失")
+        val expiresAt = normalizedExpiryMillis(account.auth)
+        if (expiresAt > 0 && System.currentTimeMillis() >= expiresAt - refreshLeadMs(account)) {
+            account = refreshWithLock(context, account)
+        }
+        return account
+    }
+
     private fun headersFor(account: Account): MutableMap<String, String> {
         val auth = account.auth; val profile = account.profile
         val enterprise = profile.optString("enterpriseId", auth.optString("enterpriseId"))
@@ -908,6 +971,7 @@ object NativeCore {
         body: JSONObject,
         requiredRegion: AccountRegion,
         sessionKey: String? = null,
+        model: String? = null,
     ): UpstreamCall {
         // 此前这里是「白名单过滤」：把客户端 body 里允许的键拷贝进一个新 JSONObject。
         // 问题不只是顺序——白名单本身就和官方不一致（官方不发 stop/seed/user/n 等，
@@ -939,7 +1003,14 @@ object NativeCore {
         body.keys().forEach { key ->
             if (key !in BODY_FIELD_ORDER && key in EXTRA_FIELD_ALLOWLIST) filtered.put(key, body.get(key))
         }
-        val account = accountForRequest(context, requiredRegion, sessionKey)
+        // 有 model 时走带故障转移的选号：同一请求内会避开已被判定失败的账号
+        // （额度耗尽立即避、连续错误累计 5 次避）。没有 model 时退回原逻辑，
+        // 保证 token 刷新、拉模型目录等非对话链路行为不变。
+        val account = if (model != null) {
+            accountForRequestWithFailover(context, model, requiredRegion, sessionKey)
+        } else {
+            accountForRequest(context, requiredRegion, sessionKey)
+        }
         // 主对话走会话头版本：官方每一笔对话请求都挂会话上下文，
         // 这也是「反代看起来像 CLI」最关键的一层（详见 headersForConversation 注释）。
         val url = "${account.backend}/v2/chat/completions"

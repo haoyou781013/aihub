@@ -409,7 +409,10 @@ class ApiHostService : Service() {
             while (true) {
                 // 会话粘性：拿到本次请求的会话标识，让同一会话固定同一账号。
                 // 没有会话头时传 null，退化为普通加权选号（行为与之前一致）。
-                val upstream = NativeCore.upstreamRequest(this, chatBody, region, sessionKeyFor(reqHeaders))
+                val upstream = NativeCore.upstreamRequest(
+                    this, chatBody, region, sessionKeyFor(reqHeaders),
+                    model = model,
+                )
                 account = upstream.account
                 call = NativeCore.http.newCall(upstream.request)
                 // 网络层异常单独兜一层：连接被重置/DNS 抖动/复用到死连接时，
@@ -440,15 +443,38 @@ class ApiHostService : Service() {
                 // （markAccountSuccess:228），所以 streak 只在失败链里增长。
                 val streak = (NativeCore.store(this).getAccount(account.key)
                     ?.optInt("failure_count") ?: 0) + 1
-                NativeCore.store(this).markAccountFailure(
-                    account.key,
-                    NativeCore.cooldownFor(code, resetAtSeconds = null, streak = streak),
-                )
-                if (code in RETRYABLE_STATUS && attempt == 0 && !socket.isClosed) {
+
+                // 区分「额度耗尽」与「临时错误」—— 移植自 workbuddy2api v2.0.8 的
+                // error_outcome()。额度耗尽没有重试价值，冷却到期后也不该再被选中；
+                // 而偶发 5xx 累计到阈值才放弃，否则会因一次网络抖动丢掉健康账号。
+                val failKind = FailoverState.classify(code, raw)
+
+                // 额度耗尽用更长的冷却：它不会自己恢复，冷却短了只是反复撞墙。
+                // 2 小时是个折中值 —— 足够让用户手动充值/切号，也不至于永久拉黑。
+                val cooldown = if (failKind == FailoverState.FailKind.QUOTA) {
+                    2 * 3600L
+                } else {
+                    NativeCore.cooldownFor(code, resetAtSeconds = null, streak = streak)
+                }
+                NativeCore.store(this).markAccountFailure(account.key, cooldown)
+                FailoverState.record(model, account.key, failKind)
+
+                // 换号条件：额度耗尽立即换；其它错误沿用原状态码白名单
+                val shouldRetry = when (failKind) {
+                    FailoverState.FailKind.QUOTA -> true
+                    else -> code in RETRYABLE_STATUS
+                }
+                // 允许遍历全部候选（原实现只重试 1 次），上限取候选数防死循环
+                val maxAttempts = NativeCore.store(this).countHealthy(region.id).coerceAtLeast(1)
+                if (shouldRetry && attempt < maxAttempts && !socket.isClosed) {
                     attempt++
                     response.close()
                     val healthy = NativeCore.store(this).countHealthy(region.id)
-                    Log.w(TAG, "upstream $code on ${account.uid}; retrying with another account (healthy=$healthy)")
+                    Log.w(
+                        TAG,
+                        "upstream $code on ${account.uid} (${failKind}); " +
+                            "retry ${attempt}/${maxAttempts} with another account (healthy=$healthy)"
+                    )
                     if (healthy < 1) {
                         logUsage(protocol, model, startedAt, "error", "HTTP $code", null, inputSummary, "", "", app, account)
                         json(output, code, safeUpstreamError(raw, code))
@@ -467,7 +493,10 @@ class ApiHostService : Service() {
                 return
             }
             // 请求成功：清掉失败计数，让权重里的成功率因子恢复（对齐上游 mark_success）。
-            account?.let { NativeCore.store(this).markAccountSuccess(it.key) }
+            account?.let {
+                NativeCore.store(this).markAccountSuccess(it.key)
+                FailoverState.record(model, it.key, FailoverState.FailKind.SUCCESS)
+            }
             val successResponse = response ?: throw IOException("上游响应为空")
             val source = successResponse.body?.source() ?: throw IOException("上游响应为空")
             // Prefetch the first data event before committing HTTP 200, preserving upstream error semantics.
