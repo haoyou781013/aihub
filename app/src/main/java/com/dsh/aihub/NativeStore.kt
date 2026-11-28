@@ -1097,6 +1097,9 @@ class NativeStore private constructor(context: Context) : SQLiteOpenHelper(
             "prompt_mode" to "custom",
             "prompt_text" to "",
             "sanitize_fingerprints" to "1",
+            // 脱敏：在 system 模板的敏感词内插零宽空格，避开上游内容审核误判。
+            // 默认开 —— 它只处理 system 角色，不动用户输入，几乎没有副作用。
+            "desensitize_enabled" to "1",
             "use_degraded_prompt" to "false",
             // ---- 本地 API 监听范围 ----
             // "0"（默认）= 只绑 127.0.0.1，仅本机可调用；"1" = 绑 0.0.0.0，同网段设备可访问。

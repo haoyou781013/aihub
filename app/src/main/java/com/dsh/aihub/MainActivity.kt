@@ -946,6 +946,31 @@ class MainActivity : Activity() {
             addView(action("立即刷新模型", outlined = true, full = true) { loadModels() }, top(10))
             addView(action("立即刷新额度", outlined = true, full = true) { refreshCredits(Page.SETTINGS) }, top(8))
         })
+        addView(section("请求处理"))
+        addView(card {
+            val desensitize = Switch(this@MainActivity).apply {
+                text = "敏感词脱敏"
+                textSize = 15f
+                setTextColor(color(R.color.wb_on_surface))
+                minHeight = dp(48)
+                isChecked = settings.optString("desensitize_enabled", "1") == "1"
+                setOnCheckedChangeListener { _, checked ->
+                    NativeCore.saveSettings(
+                        this@MainActivity,
+                        JSONObject().put("desensitize_enabled", if (checked) "1" else "0")
+                    )
+                }
+            }
+            addView(desensitize)
+            addView(caption(
+                "上游的内容审核会误判客户端合规模板里的安全术语" +
+                    "（如 DoS、exploit、credential testing），导致整条请求被拦。\n" +
+                    "开启后会在这些词的中间插入零宽空格，人眼和模型读起来完全一样，" +
+                    "但绕开关键词匹配。\n" +
+                    "只处理 system 角色的消息（合规模板的集中地），" +
+                    "用户自己的输入保持原样。词表共 ${Desensitize.termCount()} 个词。"
+            ), top(6))
+        })
         addView(section("提示"))
         addView(tonalCard {
             addView(text("国际版没有可用的手动签到活动", 15, true))

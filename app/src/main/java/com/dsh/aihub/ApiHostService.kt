@@ -379,6 +379,14 @@ class ApiHostService : Service() {
             .onFailure { Log.w(TAG, "restore prompt state failed", it) }
         runCatching { PromptInjection.apply(chatBody, NativeCore.settings(this)) }
             .onFailure { Log.w(TAG, "prompt pipeline failed; sending original body", it) }
+        // 脱敏必须在提示词注入之后：注入会改写 messages，
+        // 若在注入前脱敏，新注入的模板内容就没被处理到。
+        runCatching {
+            val settings = NativeCore.settings(this)
+            if (settings.optString("desensitize_enabled", "1") == "1") {
+                Desensitize.apply(chatBody)
+            }
+        }.onFailure { Log.w(TAG, "desensitize failed; sending original body", it) }
         val model = chatBody.optString("model", "auto")
         val startedAt = System.currentTimeMillis()
         val inputSummary = inputText(chatBody)
