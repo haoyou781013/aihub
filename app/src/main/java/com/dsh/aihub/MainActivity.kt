@@ -1810,6 +1810,80 @@ class MainActivity : Activity() {
             if (source.isNotBlank()) add(source)
         }
         addView(caption(if (notes.isEmpty()) summary else summary + "\n" + notes.joinToString("\n")), top(10))
+
+        // 路由状态：已绑定某账号时显示出来，让用户知道这个模型不会走自动选号
+        val modelId = model.optString("id")
+        val routed = runCatching { NativeCore.store(this@MainActivity).getModelRoute(modelId) }.getOrNull()
+        addView(row(top = 10) {
+            if (routed != null) {
+                addView(chip("固定账号", R.color.wb_primary_container, R.color.wb_primary))
+                val uid = runCatching {
+                    NativeCore.store(this@MainActivity).getAccount(routed)?.optString("uid")
+                }.getOrNull().orEmpty()
+                addView(caption(" · ${uid.ifBlank { routed.take(8) }}"), weighted(start = 6))
+            } else {
+                addView(caption("自动选号"), weighted())
+            }
+            addView(action(if (routed != null) "改路由" else "指定账号") {
+                showModelRouteDialog(modelId)
+            })
+        })
+    }
+
+    /**
+     * 模型路由选择弹窗。
+     *
+     * <p>把某个模型固定到一个账号，用于「某账号专门开了高级模型配额」这类场景。
+     * 与自动选号的关系：路由只决定**首选**，路由账号不可用时仍会自动回落到
+     * 其它账号（见 NativeCore.accountForRequestWithFailover 的注释）。</p>
+     */
+    private fun showModelRouteDialog(modelId: String) {
+        val accounts = runCatching { NativeCore.store(this).listAccounts() }.getOrNull() ?: JSONArray()
+        val names = mutableListOf<String>()
+        val keys = mutableListOf<String>()
+        names += "自动选号（推荐）"
+        keys += ""
+        for (i in 0 until accounts.length()) {
+            val acc = accounts.optJSONObject(i) ?: continue
+            val key = acc.optString("account_key")
+            if (key.isBlank()) continue
+            val uid = acc.optString("uid").ifBlank { key.take(8) }
+            val region = AccountRegion.from(acc.optString("region")).label
+            val enabled = acc.optBoolean("enabled", true)
+            val credits = if (acc.isNull("credits_remaining")) "" else " · 余 ${acc.optDouble("credits_remaining", 0.0).toInt()}"
+            val suffix = when {
+                !enabled -> "（已停用）"
+                acc.optDouble("cooldown_until", 0.0) > System.currentTimeMillis() / 1000 -> "（冷却中）"
+                else -> ""
+            }
+            names += "$uid · $region$credits$suffix"
+            keys += key
+        }
+
+        val current = runCatching { NativeCore.store(this).getModelRoute(modelId) }.getOrNull().orEmpty()
+        val checked = keys.indexOf(current).coerceAtLeast(0)
+
+        android.app.AlertDialog.Builder(this)
+            .setTitle("「$modelId」使用哪个账号？")
+            .setSingleChoiceItems(names.toTypedArray(), checked) { dialog, which ->
+                val target = keys.getOrNull(which).orEmpty()
+                val ok = runCatching {
+                    NativeCore.store(this).setModelRoute(modelId, target.ifBlank { null })
+                }.getOrDefault(false)
+                toast(
+                    when {
+                        !ok -> "保存失败"
+                        target.isBlank() -> "已改为自动选号"
+                        else -> "已固定到 ${names[which].substringBefore(" ·")}"
+                    }
+                )
+                // 路由变更后清掉该模型的运行态，让下次请求按新路由重新决策
+                FailoverState.reset(modelId)
+                dialog.dismiss()
+                render(Page.MODELS)
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     /** 成本倍率徽标：上游 credits（成本系数）。>0 显示「成本 x0.79」，0 显示「免费」；上游未标注返回 null。 */

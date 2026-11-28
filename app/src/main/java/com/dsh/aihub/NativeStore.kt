@@ -148,6 +148,15 @@ class NativeStore private constructor(context: Context) : SQLiteOpenHelper(
             last_active REAL NOT NULL
         )""")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_sb_active ON session_bindings(last_active)")
+        // 模型路由：把某个模型固定绑定到某个账号。
+        // 与 FailoverState 的区别：这里是**用户显式指定**的持久配置，
+        // FailoverState 是运行时自动决策的临时状态。
+        // 场景：某个账号专门开了高级模型配额，希望指定模型只走它。
+        db.execSQL("""CREATE TABLE IF NOT EXISTS model_routes (
+            model TEXT PRIMARY KEY,
+            account_key TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        )""")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_accounts_pick ON accounts(enabled, cooldown_until, priority)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_logs(ts)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_logs(model)")
@@ -504,6 +513,48 @@ class NativeStore private constructor(context: Context) : SQLiteOpenHelper(
      *
      * @param sessionKey 会话标识（如 X-Conversation-ID）；空则退化为普通选号
      */
+    // ── 模型路由 ──
+
+    /**
+     * 读取指定模型绑定的账号 key。
+     *
+     * @return 绑定的账号 key；无绑定或账号已失效返回 null
+     */
+    fun getModelRoute(model: String): String? = run {
+        readableDatabase.rawQuery(
+            "SELECT account_key FROM model_routes WHERE model=?", arrayOf(model)
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    }
+
+    /** 全部路由：model -> accountKey */
+    fun listModelRoutes(): Map<String, String> = run {
+        val out = mutableMapOf<String, String>()
+        readableDatabase.rawQuery("SELECT model, account_key FROM model_routes", null).use { c ->
+            while (c.moveToNext()) out[c.getString(0)] = c.getString(1)
+        }
+        out
+    }
+
+    /** 设置/取消绑定。accountKey 为 null 或空表示删除该模型的路由。 */
+    fun setModelRoute(model: String, accountKey: String?): Boolean = synchronized(lock) {
+        if (model.isBlank()) return@synchronized false
+        if (accountKey.isNullOrBlank()) {
+            writableDatabase.delete("model_routes", "model=?", arrayOf(model))
+        } else {
+            writableDatabase.insertWithOnConflict(
+                "model_routes",
+                null,
+                ContentValues().apply {
+                    put("model", model)
+                    put("account_key", accountKey)
+                    put("updated_at", nowSeconds())
+                },
+                SQLiteDatabase.CONFLICT_REPLACE
+            )
+        }
+        true
+    }
+
     fun selectAccountForSession(sessionKey: String?, region: String? = null): JSONObject? {
         if (sessionKey.isNullOrBlank()) return selectAccount(region = region)
         val key = sessionKey.trim()

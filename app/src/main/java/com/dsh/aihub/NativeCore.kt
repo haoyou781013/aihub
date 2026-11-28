@@ -250,6 +250,32 @@ object NativeCore {
      */
     private fun nowSeconds(): Long = System.currentTimeMillis() / 1000
 
+    /**
+     * 组装备选账号列表（排除 [excluding]）。
+     *
+     * <p>可用性口径与 [NativeStore.selectAccount] 保持一致：
+     * 启用、未冷却、有额度、区域匹配。四者缺一不可，否则选出来也用不了。</p>
+     */
+    private fun fallbackCandidates(
+        context: Context,
+        region: AccountRegion?,
+        excluding: String?,
+    ): List<String> {
+        val out = mutableListOf<String>()
+        val all = store(context).listAccounts()
+        for (i in 0 until all.length()) {
+            val acc = all.optJSONObject(i) ?: continue
+            val key = acc.optString("account_key")
+            if (key.isBlank() || key == excluding) continue
+            if (!acc.optBoolean("enabled", true)) continue
+            if (acc.optDouble("cooldown_until", 0.0) > nowSeconds()) continue
+            if (!acc.isNull("credits_remaining") && acc.optDouble("credits_remaining") <= 0) continue
+            if (region != null && acc.optString("region") != region.id) continue
+            out += key
+        }
+        return out
+    }
+
     fun accountForRequestWithFailover(
         context: Context,
         model: String,
@@ -258,27 +284,40 @@ object NativeCore {
     ): Account {
         migrateLegacy(context)
 
-        // ① 先走原有逻辑拿到「首选项」，保持权重/会话粘性行为不变
-        val preferred = runCatching {
-            store(context).selectAccountForSession(sessionKey, region?.id)
-                ?.getString("account_key")
+        // ① 用户显式路由优先：指定了「某模型走某账号」时，直接用它。
+        //    这一层在加权选号之上，因为用户意图明确，不该被权重算法覆盖。
+        //    但如果那个账号已被本请求判定失败（额度耗尽/连续错误），仍要回落到自动选号，
+        //    否则路由会把请求死锁在一个不可用的账号上。
+        val routedKey = runCatching {
+            store(context).getModelRoute(model)
         }.getOrNull()
+
+        val routedUsable = routedKey != null && runCatching {
+            val acc = store(context).getAccount(routedKey)
+            acc != null &&
+                acc.optBoolean("enabled", true) &&
+                acc.optDouble("cooldown_until", 0.0) <= nowSeconds() &&
+                (acc.isNull("credits_remaining") || acc.optDouble("credits_remaining") > 0) &&
+                (region == null || acc.optString("region") == region.id)
+        }.getOrDefault(false)
+
+        // 首选项：有路由且可用时用路由的，否则走原有加权选号。
+        // 注意路由只决定「首选」，真正的失败转移仍由下面的 FailoverState 负责 ——
+        // 路由账号被判定失败后会自动回落到 fallbackCandidates 里的其它账号。
+
+        val preferred = if (routedKey != null && routedUsable) {
+            routedKey
+        } else {
+            runCatching {
+                store(context).selectAccountForSession(sessionKey, region?.id)
+                    ?.getString("account_key")
+            }.getOrNull()
+        }
 
         // ② 组装候选列表：首选项排最前，其余按优先级补上
         val candidates = buildList {
             if (preferred != null) add(preferred)
-            val all = store(context).listAccounts()
-            for (i in 0 until all.length()) {
-                val acc = all.optJSONObject(i) ?: continue
-                val key = acc.optString("account_key")
-                if (key.isBlank() || key == preferred) continue
-                // 与 selectAccount 的可用性口径保持一致
-                if (!acc.optBoolean("enabled", true)) continue
-                if (acc.optDouble("cooldown_until", 0.0) > nowSeconds()) continue
-                if (!acc.isNull("credits_remaining") && acc.optDouble("credits_remaining") <= 0) continue
-                if (region != null && acc.optString("region") != region.id) continue
-                add(key)
-            }
+            addAll(fallbackCandidates(context, region, preferred))
         }
 
         // ③ 让 FailoverState 从候选里挑一个没被本请求判定失败的
